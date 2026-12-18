@@ -497,15 +497,14 @@ impl Element for Img {
             cx,
             |style, window, cx| {
                 // yeti: a lazy image off screen (with a margin, so pictures about to scroll in
-                // start loading) leaves the cache alone this frame.
-                if layout_state.lazy
-                    && !window
-                        .content_mask()
-                        .bounds
-                        .dilate(LAZY_IMAGE_MARGIN)
-                        .intersects(&bounds)
-                {
-                    return;
+                // start loading) leaves the cache alone this frame. Clips that don't overlap
+                // intersect to an empty mask placed next to the image, so an empty mask means
+                // hidden whatever its position.
+                if layout_state.lazy {
+                    let mask = window.content_mask().bounds;
+                    if mask.is_empty() || !mask.dilate(LAZY_IMAGE_MARGIN).intersects(&bounds) {
+                        return;
+                    }
                 }
                 if let Some(Ok(data)) = source.use_data(
                     self.image_cache
