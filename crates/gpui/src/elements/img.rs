@@ -30,6 +30,9 @@ use super::{Stateful, StatefulInteractiveElement};
 /// The delay before showing the loading state.
 pub const LOADING_DELAY: Duration = Duration::from_millis(200);
 
+/// yeti: how far outside the visible area a `load_when_visible` image already loads.
+const LAZY_IMAGE_MARGIN: Pixels = px(240.0);
+
 /// A type alias to the resource loader that the `img()` element uses.
 ///
 /// Note: that this is only for Resources, like URLs or file paths.
@@ -193,6 +196,7 @@ pub struct Img {
     source: ImageSource,
     style: ImageStyle,
     image_cache: Option<AnyImageCache>,
+    load_when_visible: bool,
 }
 
 /// Create a new image element.
@@ -203,6 +207,7 @@ pub fn img(source: impl Into<ImageSource>) -> Img {
         source: source.into(),
         style: ImageStyle::default(),
         image_cache: None,
+        load_when_visible: false,
     }
 }
 
@@ -232,6 +237,17 @@ impl Img {
             ..self
         }
     }
+
+    /// yeti: ask the image cache for the picture only while the element's bounds meet the
+    /// visible area (the content mask of its scroll containers), so an image scrolled away is not
+    /// requested every frame and a bounded cache can let it go. Takes effect only when the width
+    /// and height are both set: layout then never needs the picture. The first frame of an
+    /// animated image is drawn, and `with_loading` / `with_fallback` are not shown.
+    #[inline]
+    pub fn load_when_visible(mut self) -> Self {
+        self.load_when_visible = true;
+        self
+    }
 }
 
 impl Deref for Stateful<Img> {
@@ -259,6 +275,8 @@ struct ImgState {
 pub struct ImgLayoutState {
     frame_index: usize,
     replacement: Option<AnyElement>,
+    /// yeti: `load_when_visible` applied (the picture was not asked for during layout).
+    lazy: bool,
 }
 
 impl Element for Img {
@@ -283,7 +301,9 @@ impl Element for Img {
         let mut layout_state = ImgLayoutState {
             frame_index: 0,
             replacement: None,
+            lazy: false,
         };
+        let mut lazy = false;
 
         window.with_optional_element_state(global_id, |state, window| {
             let mut state = state.map(|state| {
@@ -303,6 +323,15 @@ impl Element for Img {
                 cx,
                 |mut style, window, cx| {
                     let mut replacement_id = None;
+
+                    // yeti: a sized lazy image needs no picture for layout; paint asks for it
+                    // only when it is on screen.
+                    let sized = matches!(style.size.width, Length::Definite(_))
+                        && matches!(style.size.height, Length::Definite(_));
+                    lazy = self.load_when_visible && sized;
+                    if lazy {
+                        return window.request_layout(style, None, cx);
+                    }
 
                     match self.source.use_data(
                         self.image_cache
@@ -416,6 +445,7 @@ impl Element for Img {
             );
 
             layout_state.frame_index = frame_index;
+            layout_state.lazy = lazy;
 
             ((layout_id, layout_state), state)
         })
@@ -466,6 +496,16 @@ impl Element for Img {
             window,
             cx,
             |style, window, cx| {
+                // yeti: a lazy image off screen (with a margin, so pictures about to scroll in
+                // start loading) leaves the cache alone this frame. Clips that don't overlap
+                // intersect to an empty mask placed next to the image, so an empty mask means
+                // hidden whatever its position.
+                if layout_state.lazy {
+                    let mask = window.content_mask().bounds;
+                    if mask.is_empty() || !mask.dilate(LAZY_IMAGE_MARGIN).intersects(&bounds) {
+                        return;
+                    }
+                }
                 if let Some(Ok(data)) = source.use_data(
                     self.image_cache
                         .clone()
@@ -691,7 +731,7 @@ impl Asset for ImageAssetLoader {
                                 pixel.swap(0, 2);
                             }
 
-                            SmallVec::from_elem(Frame::new(data), 1)
+                            SmallVec::from_buf([Frame::new(data)])
                         }
                     }
                     _ => {
@@ -708,7 +748,7 @@ impl Asset for ImageAssetLoader {
                             pixel.swap(0, 2);
                         }
 
-                        SmallVec::from_elem(Frame::new(data), 1)
+                        SmallVec::from_buf([Frame::new(data)])
                     }
                 };
 

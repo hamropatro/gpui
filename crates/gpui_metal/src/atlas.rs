@@ -98,12 +98,23 @@ impl PlatformAtlas for MetalAtlas {
     }
 }
 
+/// yeti: pictures above this many pixels (512²) get their own texture (`MetalAtlasState::allocate`).
+const OWN_TEXTURE_MIN_AREA: i64 = 512 * 512;
+
 impl MetalAtlasState {
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
     ) -> Option<AtlasTile> {
+        // yeti: a large picture gets a texture of its own, sized to it, so it never pins (or
+        // forces) a whole 2048² page; the texture goes as soon as the picture is removed.
+        let own_texture = texture_kind == AtlasTextureKind::Polychrome
+            && size.width.0 as i64 * size.height.0 as i64 > OWN_TEXTURE_MIN_AREA;
+        if own_texture {
+            let texture = self.push_texture_sized(size, texture_kind, true);
+            return texture.allocate(size);
+        }
         {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -129,6 +140,16 @@ impl MetalAtlasState {
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
     ) -> &mut MetalAtlasTexture {
+        self.push_texture_sized(min_size, kind, false)
+    }
+
+    /// `exact`: the texture is `min_size` (capped at the GPU maximum), not at least a page.
+    fn push_texture_sized(
+        &mut self,
+        min_size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+        exact: bool,
+    ) -> &mut MetalAtlasTexture {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(2048),
             height: DevicePixels(2048),
@@ -138,7 +159,11 @@ impl MetalAtlasState {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        let size = if exact {
+            min_size.min(&MAX_ATLAS_SIZE)
+        } else {
+            min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE)
+        };
         let texture_descriptor = metal::TextureDescriptor::new();
         texture_descriptor.set_width(size.width.into());
         texture_descriptor.set_height(size.height.into());

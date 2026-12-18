@@ -2462,7 +2462,7 @@ impl Image {
                 pixel.swap(0, 2);
             }
 
-            Ok(SmallVec::from_elem(Frame::new(data), 1))
+            Ok(SmallVec::from_buf([Frame::new(data)]))
         }
 
         let frames = match self.format {
