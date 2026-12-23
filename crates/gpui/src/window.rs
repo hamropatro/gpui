@@ -1010,6 +1010,9 @@ pub struct Window {
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
+    /// yeti: hollowed image IDs that missed this window's sprite atlas (e.g. second window or
+    /// device loss); caches consume their entries via `take_missing_image` to reload them.
+    missing_images: FxHashSet<crate::ImageId>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
     /// yeti: frame-time overlay (from Zed), painted straight into the scene when shown.
@@ -1742,6 +1745,7 @@ impl Window {
             prompt: None,
             client_inset: None,
             image_cache_stack: Vec::new(),
+            missing_images: FxHashSet::default(),
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
@@ -4406,18 +4410,31 @@ impl Window {
             frame_index,
         };
 
-        let tile = self
+        assert!(
+            frame_index < data.frame_count(),
+            "frame_index {} out of bounds for image with {} frame(s)",
+            frame_index,
+            data.frame_count()
+        );
+        let Some(tile) = self
             .sprite_atlas
             .get_or_insert_with(&params.into(), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
+                let Some(bytes) = data.as_bytes(frame_index) else {
+                    return Ok(None);
+                };
+                Ok(Some((data.size(frame_index), Cow::Borrowed(bytes))))
             })?
-            .expect("Callback above only returns Some");
+        else {
+            // yeti: hollowed RenderImage missed this window's atlas (e.g. device lost or
+            // painted in a secondary window); mark it once for cache reload and skip this frame.
+            // Request an animation frame only on the first miss so non-reloading caches cannot
+            // spin at 60/120 Hz.
+            if self.missing_images.insert(data.id) && !self.rendered_entity_stack.is_empty() {
+                self.request_animation_frame();
+            }
+            return Ok(());
+        };
+        self.missing_images.remove(&data.id);
         let content_mask = self.content_mask().scale(scale_factor);
         let corner_radii = corner_radii.scale(scale_factor);
         let opacity = self.element_opacity();
@@ -4474,8 +4491,24 @@ impl Window {
         });
     }
 
+    /// yeti: whether `(image_id, frame_index)` is currently uploaded in this window's sprite atlas.
+    pub fn is_image_uploaded(&self, image_id: crate::ImageId, frame_index: usize) -> bool {
+        let params = RenderImageParams {
+            image_id,
+            frame_index,
+        };
+        self.sprite_atlas.contains(&params.into())
+    }
+
+    /// yeti: returns true (and clears the flag) if a hollowed image with `image_id` missed this
+    /// window's sprite atlas and needs its CPU pixels reloaded.
+    pub fn take_missing_image(&mut self, image_id: crate::ImageId) -> bool {
+        self.missing_images.remove(&image_id)
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+        self.missing_images.remove(&data.id);
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,

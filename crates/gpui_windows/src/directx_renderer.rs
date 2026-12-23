@@ -52,6 +52,9 @@ pub(crate) struct DirectXRenderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+    /// yeti: last time a frame actually drew paths; intermediate + MSAA textures are dropped
+    /// once unused for 1 s so idle/text/image windows don't keep window-sized MSAA targets.
+    path_textures_last_used: Option<std::time::Instant>,
 }
 
 /// Direct3D objects
@@ -70,10 +73,10 @@ struct DirectXResources {
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
 
-    // Path intermediate textures (with MSAA)
-    path_intermediate_texture: ID3D11Texture2D,
+    // Path intermediate textures (with MSAA), allocated lazily on frames that draw paths.
+    path_intermediate_texture: Option<ID3D11Texture2D>,
     path_intermediate_srv: Option<ID3D11ShaderResourceView>,
-    path_intermediate_msaa_texture: ID3D11Texture2D,
+    path_intermediate_msaa_texture: Option<ID3D11Texture2D>,
     path_intermediate_msaa_view: Option<ID3D11RenderTargetView>,
 
     // Cached viewport
@@ -173,6 +176,7 @@ impl DirectXRenderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            path_textures_last_used: None,
         })
     }
 
@@ -295,6 +299,7 @@ impl DirectXRenderer {
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
+        self.path_textures_last_used = None;
         Ok(())
     }
 
@@ -308,6 +313,7 @@ impl DirectXRenderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        self.prepare_path_intermediate_textures(scene)?;
         self.pre_draw(&match background_appearance {
             WindowBackgroundAppearance::Opaque => [1.0f32; 4],
             _ => [0.0f32; 4],
@@ -386,6 +392,7 @@ impl DirectXRenderer {
         }
 
         resources.recreate_resources(devices, width, height)?;
+        self.path_textures_last_used = None;
 
         unsafe {
             devices
@@ -494,6 +501,49 @@ impl DirectXRenderer {
         )
     }
 
+    /// yeti: create path intermediate + MSAA textures only while frames draw paths; drop them
+    /// once no frame has drawn a path for 1 second (mirrors Metal Patch #8).
+    fn prepare_path_intermediate_textures(&mut self, scene: &Scene) -> Result<()> {
+        const KEEP: std::time::Duration = std::time::Duration::from_secs(1);
+        let now = std::time::Instant::now();
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if scene.paths.is_empty() {
+            if let Some(last_used) = self.path_textures_last_used
+                && now.duration_since(last_used) > KEEP
+            {
+                if resources.path_intermediate_srv.is_some() {
+                    let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+                    unsafe {
+                        devices.device_context.VSSetShaderResources(0, Some(&null_srv));
+                        devices.device_context.PSSetShaderResources(0, Some(&null_srv));
+                    }
+                }
+                resources.path_intermediate_texture = None;
+                resources.path_intermediate_srv = None;
+                resources.path_intermediate_msaa_texture = None;
+                resources.path_intermediate_msaa_view = None;
+                self.path_textures_last_used = None;
+            }
+            return Ok(());
+        }
+        self.path_textures_last_used = Some(now);
+        if resources.path_intermediate_texture.is_none() {
+            let (tex, srv) =
+                create_path_intermediate_texture(&devices.device, self.width, self.height)?;
+            let (msaa_tex, msaa_view) = create_path_intermediate_msaa_texture_and_view(
+                &devices.device,
+                self.width,
+                self.height,
+            )?;
+            resources.path_intermediate_texture = Some(tex);
+            resources.path_intermediate_srv = srv;
+            resources.path_intermediate_msaa_texture = Some(msaa_tex);
+            resources.path_intermediate_msaa_view = msaa_view;
+        }
+        Ok(())
+    }
+
     fn draw_paths_to_intermediate(&mut self, paths: &[Path<ScaledPixels>]) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
@@ -501,12 +551,23 @@ impl DirectXRenderer {
 
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
+        let path_intermediate_texture = resources
+            .path_intermediate_texture
+            .as_ref()
+            .context("missing path intermediate texture")?;
+        let path_intermediate_msaa_texture = resources
+            .path_intermediate_msaa_texture
+            .as_ref()
+            .context("missing path msaa texture")?;
+        let path_intermediate_msaa_view = resources
+            .path_intermediate_msaa_view
+            .as_ref()
+            .context("missing path msaa view")?;
         // Clear intermediate MSAA texture
         unsafe {
-            devices.device_context.ClearRenderTargetView(
-                resources.path_intermediate_msaa_view.as_ref().unwrap(),
-                &[0.0; 4],
-            );
+            devices
+                .device_context
+                .ClearRenderTargetView(path_intermediate_msaa_view, &[0.0; 4]);
             // Set intermediate MSAA texture as render target
             devices.device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.path_intermediate_msaa_view)),
@@ -544,9 +605,9 @@ impl DirectXRenderer {
         // Resolve MSAA to non-MSAA intermediate texture
         unsafe {
             devices.device_context.ResolveSubresource(
-                &resources.path_intermediate_texture,
+                path_intermediate_texture,
                 0,
-                &resources.path_intermediate_msaa_texture,
+                path_intermediate_msaa_texture,
                 0,
                 RENDER_TARGET_FORMAT,
             );
@@ -633,7 +694,9 @@ impl DirectXRenderer {
         }
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
-        let texture_view = self.atlas.get_texture_view(texture_id);
+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+            return Ok(());
+        };
         self.pipelines.mono_sprites.draw_range_with_texture(
             &devices.device,
             &devices.device_context,
@@ -657,7 +720,9 @@ impl DirectXRenderer {
         }
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
-        let texture_view = self.atlas.get_texture_view(texture_id);
+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+            return Ok(());
+        };
         self.pipelines.subpixel_sprites.draw_range_with_texture(
             &devices.device,
             &devices.device_context,
@@ -681,7 +746,9 @@ impl DirectXRenderer {
         }
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
-        let texture_view = self.atlas.get_texture_view(texture_id);
+        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+            return Ok(());
+        };
         self.pipelines.poly_sprites.draw_range_with_texture(
             &devices.device,
             &devices.device_context,
@@ -769,25 +836,18 @@ impl DirectXResources {
             )?
         };
 
-        let (
-            render_target,
-            render_target_view,
-            path_intermediate_texture,
-            path_intermediate_srv,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            viewport,
-        ) = create_resources(devices, &swap_chain, width, height)?;
+        let (render_target, render_target_view, viewport) =
+            create_resources(devices, &swap_chain, width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
-            path_intermediate_texture,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            path_intermediate_srv,
+            path_intermediate_texture: None,
+            path_intermediate_msaa_texture: None,
+            path_intermediate_msaa_view: None,
+            path_intermediate_srv: None,
             viewport,
         })
     }
@@ -799,21 +859,21 @@ impl DirectXResources {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        let (
-            render_target,
-            render_target_view,
-            path_intermediate_texture,
-            path_intermediate_srv,
-            path_intermediate_msaa_texture,
-            path_intermediate_msaa_view,
-            viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+        let (render_target, render_target_view, viewport) =
+            create_resources(devices, &self.swap_chain, width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
-        self.path_intermediate_texture = path_intermediate_texture;
-        self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
-        self.path_intermediate_msaa_view = path_intermediate_msaa_view;
-        self.path_intermediate_srv = path_intermediate_srv;
+        if self.path_intermediate_srv.is_some() {
+            let null_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            unsafe {
+                devices.device_context.VSSetShaderResources(0, Some(&null_srv));
+                devices.device_context.PSSetShaderResources(0, Some(&null_srv));
+            }
+        }
+        self.path_intermediate_texture = None;
+        self.path_intermediate_msaa_texture = None;
+        self.path_intermediate_msaa_view = None;
+        self.path_intermediate_srv = None;
         self.viewport = viewport;
         Ok(())
     }
@@ -1236,28 +1296,12 @@ fn create_resources(
 ) -> Result<(
     ID3D11Texture2D,
     Option<ID3D11RenderTargetView>,
-    ID3D11Texture2D,
-    Option<ID3D11ShaderResourceView>,
-    ID3D11Texture2D,
-    Option<ID3D11RenderTargetView>,
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device)?;
-    let (path_intermediate_texture, path_intermediate_srv) =
-        create_path_intermediate_texture(&devices.device, width, height)?;
-    let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
-        create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-    Ok((
-        render_target,
-        render_target_view,
-        path_intermediate_texture,
-        path_intermediate_srv,
-        path_intermediate_msaa_texture,
-        path_intermediate_msaa_view,
-        viewport,
-    ))
+    Ok((render_target, render_target_view, viewport))
 }
 
 #[inline]

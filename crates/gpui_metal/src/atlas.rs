@@ -96,6 +96,10 @@ impl PlatformAtlas for MetalAtlas {
             }
         }
     }
+
+    fn contains(&self, key: &AtlasKey) -> bool {
+        self.0.lock().tiles_by_key.contains_key(key)
+    }
 }
 
 /// yeti: pictures above this many pixels (512²) get their own texture (`MetalAtlasState::allocate`).
