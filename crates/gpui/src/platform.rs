@@ -1116,6 +1116,10 @@ pub trait PlatformAtlas: Send + Sync {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
+    /// yeti: whether a tile for `key` is already uploaded in this atlas.
+    fn contains(&self, _key: &AtlasKey) -> bool {
+        false
+    }
 }
 
 #[cfg(target_family = "wasm")]
@@ -1127,6 +1131,10 @@ pub trait PlatformAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
+    /// yeti: whether a tile for `key` is already uploaded in this atlas.
+    fn contains(&self, _key: &AtlasKey) -> bool {
+        false
+    }
 }
 
 #[doc(hidden)]
@@ -2462,7 +2470,7 @@ impl Image {
                 pixel.swap(0, 2);
             }
 
-            Ok(SmallVec::from_elem(Frame::new(data), 1))
+            Ok(SmallVec::from_buf([Frame::new(data)]))
         }
 
         let frames = match self.format {

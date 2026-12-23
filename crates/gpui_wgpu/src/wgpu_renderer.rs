@@ -12,6 +12,10 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_family = "wasm"))]
+use std::time::Instant;
+#[cfg(target_family = "wasm")]
+use web_time::Instant;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -146,6 +150,9 @@ pub struct WgpuRenderer {
     failed_frame_count: u32,
     device_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
     surface_configured: bool,
+    /// yeti: last time a frame actually drew paths; intermediate + MSAA textures are dropped
+    /// once unused for 1 s so idle/text/image windows don't keep window-sized MSAA targets.
+    path_textures_last_used: Option<Instant>,
 }
 
 impl WgpuRenderer {
@@ -480,6 +487,7 @@ impl WgpuRenderer {
             failed_frame_count: 0,
             device_lost: context.device_lost_flag(),
             surface_configured: true,
+            path_textures_last_used: None,
         })
     }
 
@@ -961,7 +969,36 @@ impl WgpuRenderer {
             resources.path_intermediate_view = None;
             resources.path_msaa_texture = None;
             resources.path_msaa_view = None;
+            self.path_textures_last_used = None;
         }
+    }
+
+    /// yeti: create path intermediate + MSAA textures only while frames draw paths; drop them
+    /// once no frame has drawn a path for 1 second (mirrors Metal Patch #8).
+    fn prepare_intermediate_textures(&mut self, scene: &Scene) {
+        const KEEP: std::time::Duration = std::time::Duration::from_secs(1);
+        let now = Instant::now();
+        if scene.paths.is_empty() {
+            if let Some(last_used) = self.path_textures_last_used
+                && now.duration_since(last_used) > KEEP
+            {
+                let resources = self.resources_mut();
+                if let Some(ref texture) = resources.path_intermediate_texture {
+                    texture.destroy();
+                }
+                if let Some(ref texture) = resources.path_msaa_texture {
+                    texture.destroy();
+                }
+                resources.path_intermediate_texture = None;
+                resources.path_intermediate_view = None;
+                resources.path_msaa_texture = None;
+                resources.path_msaa_view = None;
+                self.path_textures_last_used = None;
+            }
+            return;
+        }
+        self.path_textures_last_used = Some(now);
+        self.ensure_intermediate_textures();
     }
 
     fn ensure_intermediate_textures(&mut self) {
@@ -1099,8 +1136,9 @@ impl WgpuRenderer {
             }
         };
 
-        // Now that we know the surface is healthy, ensure intermediate textures exist
-        self.ensure_intermediate_textures();
+        // yeti: allocate intermediate + MSAA path textures lazily only when paths are drawn,
+        // and drop them after 1 s without paths.
+        self.prepare_intermediate_textures(scene);
 
         let frame_view = frame
             .texture
@@ -1344,7 +1382,9 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
-        let tex_info = self.atlas.get_texture_info(texture_id);
+        let Some(tex_info) = self.atlas.get_texture_info(texture_id) else {
+            return true;
+        };
         let data = unsafe { Self::instance_bytes(sprites) };
         self.draw_instances_with_texture(
             data,
@@ -1363,7 +1403,9 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
-        let tex_info = self.atlas.get_texture_info(texture_id);
+        let Some(tex_info) = self.atlas.get_texture_info(texture_id) else {
+            return true;
+        };
         let data = unsafe { Self::instance_bytes(sprites) };
         let resources = self.resources();
         let pipeline = resources
@@ -1388,7 +1430,9 @@ impl WgpuRenderer {
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> bool {
-        let tex_info = self.atlas.get_texture_info(texture_id);
+        let Some(tex_info) = self.atlas.get_texture_info(texture_id) else {
+            return true;
+        };
         let data = unsafe { Self::instance_bytes(sprites) };
         self.draw_instances_with_texture(
             data,
@@ -1651,6 +1695,7 @@ impl WgpuRenderer {
             resources.path_msaa_texture = None;
             resources.path_msaa_view = None;
         }
+        self.path_textures_last_used = None;
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -1695,6 +1740,7 @@ impl WgpuRenderer {
             resources.path_msaa_view = None;
         }
 
+        self.path_textures_last_used = None;
         self.surface_configured = true;
 
         Ok(())

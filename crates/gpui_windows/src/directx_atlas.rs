@@ -46,13 +46,16 @@ impl DirectXAtlas {
         }))
     }
 
+    /// yeti: `None` when the texture was freed (its last image was evicted) while a frame that
+    /// still draws it is replayed (cached views) or re-presented: the caller skips that batch
+    /// for this frame instead of panicking; the next real draw reloads the image.
     pub(crate) fn get_texture_view(
         &self,
         id: AtlasTextureId,
-    ) -> [Option<ID3D11ShaderResourceView>; 1] {
+    ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
         let lock = self.0.lock();
-        let tex = lock.texture(id);
-        tex.view.clone()
+        let tex = lock.texture(id)?;
+        Some(tex.view.clone())
     }
 
     pub(crate) fn handle_device_lost(
@@ -88,7 +91,9 @@ impl PlatformAtlas for DirectXAtlas {
             let tile = lock
                 .allocate(size, key.texture_kind())
                 .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
-            let texture = lock.texture(tile.texture_id);
+            let texture = lock
+                .texture(tile.texture_id)
+                .ok_or_else(|| anyhow::anyhow!("allocated tile has no texture"))?;
             texture.upload(&lock.device_context, tile.bounds, &bytes);
             lock.tiles_by_key.insert(key.clone(), tile.clone());
             Ok(Some(tile))
@@ -123,7 +128,14 @@ impl PlatformAtlas for DirectXAtlas {
             }
         }
     }
+
+    fn contains(&self, key: &AtlasKey) -> bool {
+        self.0.lock().tiles_by_key.contains_key(key)
+    }
 }
+
+/// yeti: pictures above this many pixels (512²) get their own texture (`DirectXAtlasState::allocate`).
+const OWN_TEXTURE_MIN_AREA: i64 = 512 * 512;
 
 impl DirectXAtlasState {
     fn allocate(
@@ -131,6 +143,21 @@ impl DirectXAtlasState {
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
     ) -> Option<AtlasTile> {
+        if size.width.0 <= 0
+            || size.height.0 <= 0
+            || size.width.0 > 16384
+            || size.height.0 > 16384
+        {
+            return None;
+        }
+        // yeti: a large picture gets a texture of its own, sized to it, so it never pins (or
+        // forces) a whole atlas page; the texture goes as soon as the picture is removed.
+        let own_texture = texture_kind == AtlasTextureKind::Polychrome
+            && size.width.0 as i64 * size.height.0 as i64 > OWN_TEXTURE_MIN_AREA;
+        if own_texture {
+            let texture = self.push_texture_sized(size, texture_kind, true)?;
+            return texture.allocate(size);
+        }
         {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -156,6 +183,16 @@ impl DirectXAtlasState {
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
     ) -> Option<&mut DirectXAtlasTexture> {
+        self.push_texture_sized(min_size, kind, false)
+    }
+
+    /// `exact`: the texture is `min_size` (capped at the GPU maximum), not at least a page.
+    fn push_texture_sized(
+        &mut self,
+        min_size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+        exact: bool,
+    ) -> Option<&mut DirectXAtlasTexture> {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(1024),
             height: DevicePixels(1024),
@@ -166,7 +203,11 @@ impl DirectXAtlasState {
             width: DevicePixels(16384),
             height: DevicePixels(16384),
         };
-        let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        let size = if exact {
+            min_size.min(&MAX_ATLAS_SIZE)
+        } else {
+            min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE)
+        };
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -245,18 +286,13 @@ impl DirectXAtlasState {
         }
     }
 
-    fn texture(&self, id: AtlasTextureId) -> &DirectXAtlasTexture {
-        match id.kind {
-            AtlasTextureKind::Monochrome => &self.monochrome_textures[id.index as usize]
-                .as_ref()
-                .unwrap(),
-            AtlasTextureKind::Polychrome => &self.polychrome_textures[id.index as usize]
-                .as_ref()
-                .unwrap(),
-            AtlasTextureKind::Subpixel => {
-                &self.subpixel_textures[id.index as usize].as_ref().unwrap()
-            }
-        }
+    fn texture(&self, id: AtlasTextureId) -> Option<&DirectXAtlasTexture> {
+        let textures = match id.kind {
+            AtlasTextureKind::Monochrome => &self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &self.polychrome_textures,
+            AtlasTextureKind::Subpixel => &self.subpixel_textures,
+        };
+        textures.textures.get(id.index as usize)?.as_ref()
     }
 }
 
