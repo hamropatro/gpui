@@ -58,12 +58,15 @@ impl WgpuAtlas {
         lock.flush_uploads();
     }
 
-    pub fn get_texture_info(&self, id: AtlasTextureId) -> WgpuTextureInfo {
+    /// yeti: `None` when the texture was freed (its last image was evicted) while a frame that
+    /// still draws it is replayed (cached views) or re-presented: the caller skips that batch
+    /// for this frame instead of panicking; the next real draw reloads the image.
+    pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
         let lock = self.0.lock();
-        let texture = &lock.storage[id];
-        WgpuTextureInfo {
+        let texture = lock.storage.get(id)?;
+        Some(WgpuTextureInfo {
             view: texture.view.clone(),
-        }
+        })
     }
 
     /// Handles device lost by clearing all textures and cached tiles.
@@ -127,7 +130,14 @@ impl PlatformAtlas for WgpuAtlas {
             }
         }
     }
+
+    fn contains(&self, key: &AtlasKey) -> bool {
+        self.0.lock().tiles_by_key.contains_key(key)
+    }
 }
+
+/// yeti: pictures above this many pixels (512²) get their own texture (`WgpuAtlasState::allocate`).
+const OWN_TEXTURE_MIN_AREA: i64 = 512 * 512;
 
 impl WgpuAtlasState {
     fn allocate(
@@ -135,6 +145,22 @@ impl WgpuAtlasState {
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
     ) -> Option<AtlasTile> {
+        let max_texture_size = self.max_texture_size as i32;
+        if size.width.0 <= 0
+            || size.height.0 <= 0
+            || size.width.0 > max_texture_size
+            || size.height.0 > max_texture_size
+        {
+            return None;
+        }
+        // yeti: a large picture gets a texture of its own, sized to it, so it never pins (or
+        // forces) a whole atlas page; the texture goes as soon as the picture is removed.
+        let own_texture = texture_kind == AtlasTextureKind::Polychrome
+            && size.width.0 as i64 * size.height.0 as i64 > OWN_TEXTURE_MIN_AREA;
+        if own_texture {
+            let texture = self.push_texture_sized(size, texture_kind, true);
+            return texture.allocate(size);
+        }
         {
             let textures = &mut self.storage[texture_kind];
 
@@ -156,6 +182,16 @@ impl WgpuAtlasState {
         min_size: Size<DevicePixels>,
         kind: AtlasTextureKind,
     ) -> &mut WgpuAtlasTexture {
+        self.push_texture_sized(min_size, kind, false)
+    }
+
+    /// `exact`: the texture is `min_size` (capped at the GPU maximum), not at least a page.
+    fn push_texture_sized(
+        &mut self,
+        min_size: Size<DevicePixels>,
+        kind: AtlasTextureKind,
+        exact: bool,
+    ) -> &mut WgpuAtlasTexture {
         const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
             width: DevicePixels(1024),
             height: DevicePixels(1024),
@@ -166,7 +202,11 @@ impl WgpuAtlasState {
             height: DevicePixels(max_texture_size),
         };
 
-        let size = min_size.min(&max_atlas_size).max(&DEFAULT_ATLAS_SIZE);
+        let size = if exact {
+            min_size.min(&max_atlas_size)
+        } else {
+            min_size.min(&max_atlas_size).max(&DEFAULT_ATLAS_SIZE)
+        };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel => wgpu::TextureFormat::Bgra8Unorm,
@@ -414,10 +454,14 @@ mod tests {
         let mut build = || Ok(Some((size, Cow::Owned(vec![0, 0, 0, 255]))));
 
         // Regression test: before the fix, this panicked in flush_uploads
-        atlas
+        let tile = atlas
             .get_or_insert_with(&key, &mut build)?
             .expect("tile should be created");
+        assert!(atlas.contains(&key));
+        assert!(atlas.get_texture_info(tile.texture_id).is_some());
         atlas.remove(&key);
+        assert!(!atlas.contains(&key));
+        assert!(atlas.get_texture_info(tile.texture_id).is_none());
         atlas.before_frame();
 
         Ok(())

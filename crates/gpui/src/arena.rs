@@ -75,6 +75,12 @@ pub struct Arena {
     valid: Rc<Cell<bool>>,
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
+    /// yeti: consecutive clears where `chunks.len()` exceeded the high-water need, used to
+    /// shrink transient arena spikes after a short cooldown without per-frame churn.
+    idle_clears: u8,
+    /// yeti: peak `used_chunks` seen during the current cooldown window so a single small frame
+    /// (e.g. secondary popup or skipped frame) does not over-shrink chunks needed by the main window.
+    cooldown_high_water: usize,
 }
 
 impl Drop for Arena {
@@ -92,6 +98,8 @@ impl Arena {
             valid: Rc::new(Cell::new(true)),
             current_chunk_index: 0,
             chunk_size,
+            idle_clears: 0,
+            cooldown_high_water: 0,
         }
     }
 
@@ -103,10 +111,28 @@ impl Arena {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
         self.elements.clear();
-        for chunk_index in 0..=self.current_chunk_index {
+        let used_chunks = self.current_chunk_index + 1;
+        for chunk_index in 0..used_chunks {
             self.chunks[chunk_index].reset();
         }
         self.current_chunk_index = 0;
+        // yeti: reclaim excess arena chunks once a spike subsides for 16 frames (from quiet.md),
+        // keeping the cooldown window's high-water mark so mixed-size windows never thrash.
+        let high_water = self.cooldown_high_water.max(used_chunks);
+        let keep = high_water.max(2);
+        if self.chunks.len() > keep {
+            self.cooldown_high_water = high_water;
+            self.idle_clears = self.idle_clears.saturating_add(1);
+            if self.idle_clears >= 16 {
+                self.chunks.truncate(keep);
+                self.chunks.shrink_to_fit();
+                self.idle_clears = 0;
+                self.cooldown_high_water = 0;
+            }
+        } else {
+            self.idle_clears = 0;
+            self.cooldown_high_water = 0;
+        }
     }
 
     #[inline(always)]
@@ -285,5 +311,42 @@ mod tests {
 
         arena.clear();
         let _read_value = *value;
+    }
+
+    #[test]
+    fn test_arena_trims_excess_chunks_after_cooldown() {
+        let mut arena = Arena::new(8);
+        for _ in 0..5 {
+            arena.alloc(|| 1u64);
+        }
+        assert_eq!(arena.capacity(), 40);
+        // First clear ends the spike frame (used_chunks == 5); 15 idle frames keep capacity.
+        arena.clear();
+        for _ in 0..15 {
+            arena.clear();
+        }
+        assert_eq!(arena.capacity(), 40);
+        // 16th consecutive under-utilized clear trims excess chunks down to 2.
+        arena.clear();
+        assert_eq!(arena.capacity(), 16);
+    }
+
+    #[test]
+    fn test_arena_trim_preserves_cooldown_high_water() {
+        let mut arena = Arena::new(8);
+        for _ in 0..6 {
+            arena.alloc(|| 1u64);
+        }
+        assert_eq!(arena.capacity(), 48);
+        arena.clear();
+        // 15 clears using 3 chunks, followed by 1 tiny clear using 1 chunk: should keep 3 chunks (24).
+        for _ in 0..15 {
+            for _ in 0..3 {
+                arena.alloc(|| 1u64);
+            }
+            arena.clear();
+        }
+        arena.clear();
+        assert_eq!(arena.capacity(), 24);
     }
 }
