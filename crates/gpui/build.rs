@@ -24,7 +24,25 @@ fn embed_windows_manifest() {
     let rc_file = std::path::Path::new("resources/windows/gpui.rc");
     println!("cargo:rerun-if-changed={}", manifest.display());
     println!("cargo:rerun-if-changed={}", rc_file.display());
-    embed_resource::compile(rc_file, embed_resource::NONE)
+    if cfg!(windows) {
+        embed_resource::compile(rc_file, embed_resource::NONE)
+            .manifest_required()
+            .unwrap();
+        return;
+    }
+    // Off Windows, embed-resource preprocesses the .rc into OUT_DIR and llvm-rc resolves the
+    // manifest's relative path from there: compile a copy that names it by absolute path.
+    let manifest_dir = std::path::PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let rc_text = std::fs::read_to_string(manifest_dir.join(rc_file)).unwrap();
+    let absolute = manifest_dir.join(manifest).to_string_lossy().replace('\\', "/");
+    let rc_text = rc_text.replace(
+        &format!("\"{}\"", manifest.display()),
+        &format!("\"{absolute}\""),
+    );
+    assert!(rc_text.contains(&absolute), "gpui.rc no longer names {}", manifest.display());
+    let out_rc = std::path::PathBuf::from(env::var("OUT_DIR").unwrap()).join("gpui.rc");
+    std::fs::write(&out_rc, rc_text).unwrap();
+    embed_resource::compile(&out_rc, embed_resource::NONE)
         .manifest_required()
         .unwrap();
 }
