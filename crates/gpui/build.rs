@@ -9,13 +9,46 @@ fn main() {
 
     match target.as_deref() {
         Ok("windows") => {
-            #[cfg(target_os = "windows")]
-            windows::build();
+            // By the target, not the build host: cross builds (cargo xwin on macOS) need the
+            // manifest too (per-monitor DPI awareness, Common Controls 6, Windows 10 supportedOS).
+            #[cfg(feature = "windows-manifest")]
+            embed_windows_manifest();
         }
         _ => (),
     };
 }
+/// Embeds the Windows manifest and resource file (`resources/windows/gpui.rc`).
+#[cfg(feature = "windows-manifest")]
+fn embed_windows_manifest() {
+    let manifest = std::path::Path::new("resources/windows/gpui.manifest.xml");
+    let rc_file = std::path::Path::new("resources/windows/gpui.rc");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    println!("cargo:rerun-if-changed={}", rc_file.display());
+    if cfg!(windows) {
+        embed_resource::compile(rc_file, embed_resource::NONE)
+            .manifest_required()
+            .unwrap();
+        return;
+    }
+    // Off Windows, embed-resource preprocesses the .rc into OUT_DIR and llvm-rc resolves the
+    // manifest's relative path from there: compile a copy that names it by absolute path.
+    let manifest_dir = std::path::PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let rc_text = std::fs::read_to_string(manifest_dir.join(rc_file)).unwrap();
+    let absolute = manifest_dir.join(manifest).to_string_lossy().replace('\\', "/");
+    let rc_text = rc_text.replace(
+        &format!("\"{}\"", manifest.display()),
+        &format!("\"{absolute}\""),
+    );
+    assert!(rc_text.contains(&absolute), "gpui.rc no longer names {}", manifest.display());
+    let out_rc = std::path::PathBuf::from(env::var("OUT_DIR").unwrap()).join("gpui.rc");
+    std::fs::write(&out_rc, rc_text).unwrap();
+    embed_resource::compile(&out_rc, embed_resource::NONE)
+        .manifest_required()
+        .unwrap();
+}
+
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 mod windows {
     use std::{
         ffi::OsString,
@@ -24,23 +57,6 @@ mod windows {
         path::{Path, PathBuf},
         process::{self, Command},
     };
-
-    pub(super) fn build() {
-        // Embed the Windows manifest and resource file
-        #[cfg(feature = "windows-manifest")]
-        embed_resource();
-    }
-
-    #[cfg(feature = "windows-manifest")]
-    fn embed_resource() {
-        let manifest = std::path::Path::new("resources/windows/gpui.manifest.xml");
-        let rc_file = std::path::Path::new("resources/windows/gpui.rc");
-        println!("cargo:rerun-if-changed={}", manifest.display());
-        println!("cargo:rerun-if-changed={}", rc_file.display());
-        embed_resource::compile(rc_file, embed_resource::NONE)
-            .manifest_required()
-            .unwrap();
-    }
 
     /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
     fn compile_shaders() {
