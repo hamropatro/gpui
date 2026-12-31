@@ -302,12 +302,16 @@ mod prebuilt {
             .replace("\r\n", "\n");
         let actual = source_hashes(src);
         if expected != actual {
+            // One line: cargo only reads the first line of a `cargo::error=`.
+            let one_line = |s: &str| s.trim().replace('\n', "; ");
             println!(
                 "cargo::error=gpui_windows: the checked-in shader bytecode (src/shaders_dxbc) is \
                  stale: it was compiled from other shader sources. Regenerate it with \
                  crates/gpui_windows/regenerate-shaders.sh (real fxc.exe, natively or under \
-                 Wine), or set GPUI_FXC_PATH to an fxc to compile them in this build.\n\
-                 expected:\n{expected}actual:\n{actual}"
+                 Wine), or set GPUI_FXC_PATH to an fxc to compile them in this build. \
+                 SOURCE_SHA256: [{}], sources now: [{}]",
+                one_line(&expected),
+                one_line(&actual)
             );
             std::process::exit(1);
         }
