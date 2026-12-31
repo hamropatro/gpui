@@ -9,13 +9,28 @@ fn main() {
 
     match target.as_deref() {
         Ok("windows") => {
-            #[cfg(target_os = "windows")]
-            windows::build();
+            // By the target, not the build host: cross builds (cargo xwin on macOS) need the
+            // manifest too (per-monitor DPI awareness, Common Controls 6, Windows 10 supportedOS).
+            #[cfg(feature = "windows-manifest")]
+            embed_windows_manifest();
         }
         _ => (),
     };
 }
+/// Embeds the Windows manifest and resource file (`resources/windows/gpui.rc`).
+#[cfg(feature = "windows-manifest")]
+fn embed_windows_manifest() {
+    let manifest = std::path::Path::new("resources/windows/gpui.manifest.xml");
+    let rc_file = std::path::Path::new("resources/windows/gpui.rc");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    println!("cargo:rerun-if-changed={}", rc_file.display());
+    embed_resource::compile(rc_file, embed_resource::NONE)
+        .manifest_required()
+        .unwrap();
+}
+
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 mod windows {
     use std::{
         ffi::OsString,
@@ -24,23 +39,6 @@ mod windows {
         path::{Path, PathBuf},
         process::{self, Command},
     };
-
-    pub(super) fn build() {
-        // Embed the Windows manifest and resource file
-        #[cfg(feature = "windows-manifest")]
-        embed_resource();
-    }
-
-    #[cfg(feature = "windows-manifest")]
-    fn embed_resource() {
-        let manifest = std::path::Path::new("resources/windows/gpui.manifest.xml");
-        let rc_file = std::path::Path::new("resources/windows/gpui.rc");
-        println!("cargo:rerun-if-changed={}", manifest.display());
-        println!("cargo:rerun-if-changed={}", rc_file.display());
-        embed_resource::compile(rc_file, embed_resource::NONE)
-            .manifest_required()
-            .unwrap();
-    }
 
     /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
     fn compile_shaders() {
